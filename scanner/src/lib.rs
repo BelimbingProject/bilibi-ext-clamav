@@ -1,7 +1,8 @@
 //! ClamAV scanner for `base/media`'s scanner seam (`apps/base/media/README.md`,
 //! "The scanner seam"). It streams each file to a separately installed clamd
-//! with `zINSTREAM` over a local socket or TCP and maps the answer to a
-//! [`Verdict`]. It links no libclamav and holds no ClamAV code (`NOTICE`).
+//! on the same machine with `zINSTREAM`, over a socket file or a loopback TCP
+//! port, and maps the answer to a [`Verdict`]. It links no libclamav and
+//! holds no ClamAV code (`NOTICE`).
 //!
 //! The service factory binds the scanner only when `BILIBI_CLAMAV_ADDRESS` is
 //! set, so mounting this Extension alone changes nothing (`scanner/README.md`).
@@ -22,19 +23,21 @@ use std::{
 /// The module ID and its one service.
 pub const MODULE: &str = "clamav/scanner";
 pub const SERVICE: &str = "clamav/scanner.binding";
-/// Where clamd listens: `unix:<path>` or `tcp:<host>:<port>`. Unset, no
-/// scanner is bound.
+/// Where clamd listens on this machine: `unix:<path>` or
+/// `tcp:<loopback IP address>:<port>`. Unset, no scanner is bound.
 pub const ADDRESS_VAR: &str = "BILIBI_CLAMAV_ADDRESS";
 /// The largest file sent, in bytes.
 pub const MAX_BYTES_VAR: &str = "BILIBI_CLAMAV_MAX_BYTES";
-/// How long one scan may take, in seconds.
-pub const TIMEOUT_VAR: &str = "BILIBI_CLAMAV_TIMEOUT_SECONDS";
-/// 25 MiB: the `StreamMaxLength` the Debian and Ubuntu clamd packages set.
-/// Keep this at or below clamd's own limit, or larger files always fail.
+/// 25 MiB: the `StreamMaxLength` and `MaxFileSize` the Debian and Ubuntu
+/// clamd packages set. Keep this at or below clamd's `StreamMaxLength`,
+/// `MaxFileSize` and `MaxScanSize`. Above `StreamMaxLength`, larger files
+/// always fail. Above the other two, clamd skips the file and still answers
+/// `stream: OK` (unless its `AlertExceedsMax` is on), so an unscanned file
+/// would be recorded as clean.
 pub const DEFAULT_MAX_BYTES: u64 = 25 * 1024 * 1024;
-/// Just under Media's default `media.scan.timeout_seconds` (60), so this
-/// scanner answers `Unavailable` itself before Media cuts it off.
-pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(55);
+/// How long the version check at start may take. A scan has no timeout
+/// here: Media cuts `scan` off after its `media.scan.timeout_seconds`.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// clamd's INSTREAM chunk length is 32 bits.
 const MAX_BYTES_LIMIT: u64 = u32::MAX as u64;
 /// The scanner name kept with every verdict.
@@ -47,7 +50,6 @@ const VERSION_LIMIT: usize = 64;
 pub struct Config {
     pub address: Address,
     pub max_bytes: u64,
-    pub timeout: Duration,
 }
 impl Config {
     /// Read the environment. `Ok(None)` when `BILIBI_CLAMAV_ADDRESS` is not
@@ -70,25 +72,7 @@ impl Config {
                     format!("{MAX_BYTES_VAR}: {text:?} is not a whole number of bytes from 1 to {MAX_BYTES_LIMIT}")
                 })?,
         };
-        let timeout = match read(TIMEOUT_VAR) {
-            None => DEFAULT_TIMEOUT,
-            Some(text) => text
-                .trim()
-                .parse::<u64>()
-                .ok()
-                .filter(|n| (1..=600).contains(n))
-                .map(Duration::from_secs)
-                .ok_or_else(|| {
-                    format!(
-                        "{TIMEOUT_VAR}: {text:?} is not a whole number of seconds from 1 to 600"
-                    )
-                })?,
-        };
-        Ok(Some(Self {
-            address,
-            max_bytes,
-            timeout,
-        }))
+        Ok(Some(Self { address, max_bytes }))
     }
 }
 
@@ -117,9 +101,7 @@ impl Clamd {
     }
     /// Ask clamd for its version now and keep it.
     pub async fn refresh_version(&self) -> std::io::Result<String> {
-        let found = tokio::time::timeout(self.config.timeout, clamd::version(&self.config.address))
-            .await
-            .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
+        let found = clamd::version(&self.config.address).await?;
         let found: String = found
             .chars()
             .filter(|c| !c.is_control())
@@ -136,7 +118,7 @@ impl Clamd {
         self.refresh_version().await?;
         clamd::instream(&self.config.address, bytes).await
     }
-    fn reached(&self, reached: bool, error: Option<&dyn std::fmt::Display>) {
+    fn reached(&self, reached: bool, error: Option<&std::io::Error>) {
         let was = self.reachable.swap(reached, Ordering::Relaxed);
         match (was, reached, error) {
             (true, false, Some(error)) => server_log!(
@@ -169,15 +151,10 @@ impl Scanner for Clamd {
             if bytes.len() as u64 > self.config.max_bytes {
                 return Verdict::Unavailable;
             }
-            let answer = match tokio::time::timeout(self.config.timeout, self.exchange(bytes)).await
-            {
-                Ok(Ok(answer)) => answer,
-                Ok(Err(error)) => {
+            let answer = match self.exchange(bytes).await {
+                Ok(answer) => answer,
+                Err(error) => {
                     self.reached(false, Some(&error));
-                    return Verdict::Unavailable;
-                }
-                Err(_) => {
-                    self.reached(false, Some(&"no answer in time"));
                     return Verdict::Unavailable;
                 }
             };
@@ -190,7 +167,7 @@ impl Scanner for Clamd {
                         server_log!(
                             Warning,
                             "clamd refused a file as larger than its StreamMaxLength." =>
-                            "clamd at {} refused a {}-byte file as larger than its StreamMaxLength; set {MAX_BYTES_VAR} to clamd's StreamMaxLength or lower.",
+                            "clamd at {} refused a {}-byte file as larger than its StreamMaxLength; set {MAX_BYTES_VAR} to the smallest of clamd's StreamMaxLength, MaxFileSize and MaxScanSize, or lower.",
                             self.config.address,
                             bytes.len()
                         );
@@ -242,7 +219,8 @@ fn bind(services: &Services) -> bilibi_module_registry::Result<bilibi_module_reg
 }
 
 /// Ask clamd for its version on a thread of its own, so a slow or missing
-/// clamd never holds up boot, and say plainly what happened.
+/// clamd never holds up boot, and say plainly what happened. The check gives
+/// up after [`PROBE_TIMEOUT`], so the thread always ends.
 fn probe(scanner: Arc<Clamd>) {
     let spawned = std::thread::Builder::new()
         .name("clamav-probe".into())
@@ -251,7 +229,11 @@ fn probe(scanner: Arc<Clamd>) {
                 .enable_all()
                 .build();
             let result = match runtime {
-                Ok(runtime) => runtime.block_on(scanner.refresh_version()),
+                Ok(runtime) => runtime.block_on(async {
+                    tokio::time::timeout(PROBE_TIMEOUT, scanner.refresh_version())
+                        .await
+                        .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
+                }),
                 Err(error) => Err(error),
             };
             let address = &scanner.config.address;

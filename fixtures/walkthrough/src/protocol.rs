@@ -1,18 +1,17 @@
 //! The scanner against a stand-in clamd that speaks clamd's socket protocol
-//! (`zVERSION`, `zINSTREAM`), over a Unix socket and over TCP. It needs no
-//! database and no ClamAV. Each check prints PASS or FAIL; any FAIL exits
-//! non-zero.
+//! (`zVERSION`, `zINSTREAM`), over a Unix socket and over loopback TCP. It
+//! needs no database and no ClamAV. Each check prints PASS or FAIL; any FAIL
+//! exits non-zero.
 //!
 //! The stand-in answers `stream: OK`, `stream: Win.Test.EICAR_HDB-1 FOUND`
 //! for a stream holding the EICAR test file, `INSTREAM size limit exceeded.
 //! ERROR` past its 1 MiB limit (closing without reading the rest, as clamd
 //! does), and, when told to, an error, no answer at all, or a reply that is
-//! not clamd's.
+//! not clamd's (to VERSION, or to INSTREAM).
 use crate::{eicar, Proof, Result};
 use bilibi_clamav_scanner::{Address, Clamd, Config};
 use bilibi_media::{ScanFacts, Scanner, Verdict};
 use std::{
-    path::PathBuf,
     sync::{
         atomic::{AtomicU8, AtomicUsize, Ordering},
         Arc, Mutex,
@@ -31,12 +30,25 @@ const LIMIT: usize = 1024 * 1024;
 /// The scanner's own limit in these checks: above the stand-in's, so the
 /// stand-in's size-limit reply can be seen.
 const MAX_BYTES: u64 = 4 * 1024 * 1024;
+/// How long these checks let one scan run before cutting it off, the way
+/// Media does after its `media.scan.timeout_seconds`.
 const TIMEOUT: Duration = Duration::from_secs(2);
 
 const NORMAL: u8 = 0;
 const ERROR: u8 = 1;
 const SILENT: u8 = 2;
-const GARBAGE: u8 = 3;
+/// Answers VERSION with a line that is not clamd's.
+const STRANGER: u8 = 3;
+/// INSTREAM replies that are not clamd's answer for a stream, each with its
+/// mode: another kind of server, and an OK or a FOUND that is not in clamd's
+/// exact `stream: OK` or `stream: <signature> FOUND` form.
+const NOT_CLAMD: [(u8, &str); 5] = [
+    (4, "HTTP/1.1 400 Bad Request"),
+    (5, "OK"),
+    (6, "x: OK"),
+    (7, "1: stream: OK"),
+    (8, "stream:  FOUND"),
+];
 
 /// What the stand-in saw and how it answers next.
 #[derive(Default)]
@@ -63,7 +75,9 @@ async fn serve(fake: Arc<Fake>, mut stream: impl AsyncRead + AsyncWrite + Unpin)
     let Ok(command) = command(&mut stream).await else {
         return;
     };
+    let mode = fake.mode.load(Ordering::Relaxed);
     let reply: String = match command.as_slice() {
+        b"zVERSION" if mode == STRANGER => "SSH-2.0-OpenSSH_9.9".into(),
         b"zVERSION" => VERSION.into(),
         b"zINSTREAM" => {
             let (mut bytes, mut chunks) = (Vec::new(), 0);
@@ -92,15 +106,17 @@ async fn serve(fake: Arc<Fake>, mut stream: impl AsyncRead + AsyncWrite + Unpin)
             if let Ok(mut received) = fake.received.lock() {
                 *received = (bytes, chunks);
             }
-            match fake.mode.load(Ordering::Relaxed) {
+            match mode {
                 ERROR => "Can't allocate memory ERROR".into(),
                 SILENT => {
                     tokio::time::sleep(Duration::from_secs(30)).await;
                     return;
                 }
-                GARBAGE => "HTTP/1.1 400 Bad Request".into(),
-                _ if infected => format!("stream: {SIGNATURE} FOUND"),
-                _ => "stream: OK".into(),
+                _ => match NOT_CLAMD.iter().find(|(forged, _)| *forged == mode) {
+                    Some((_, reply)) => (*reply).into(),
+                    None if infected => format!("stream: {SIGNATURE} FOUND"),
+                    None => "stream: OK".into(),
+                },
             }
         }
         _ => "UNKNOWN COMMAND".into(),
@@ -110,11 +126,7 @@ async fn serve(fake: Arc<Fake>, mut stream: impl AsyncRead + AsyncWrite + Unpin)
 }
 
 fn scanner(address: Address, max_bytes: u64) -> Clamd {
-    Clamd::new(Config {
-        address,
-        max_bytes,
-        timeout: TIMEOUT,
-    })
+    Clamd::new(Config { address, max_bytes })
 }
 
 async fn scan(scanner: &Clamd, bytes: &[u8]) -> Verdict {
@@ -156,21 +168,27 @@ pub async fn run() -> Result<()> {
     });
 
     println!("== addresses");
-    let parsed = Address::parse(&format!("unix:{}", socket.display()));
-    proof.check(
-        parsed.as_ref().ok() == Some(&Address::Unix(socket.clone())),
-        "unix:<path> names a socket file",
-    );
-    proof.check(
-        Address::parse("tcp:127.0.0.1:3310") == Ok(Address::Tcp("127.0.0.1:3310".into())),
-        "tcp:<host>:<port> names a TCP address",
-    );
+    let at_socket = format!("unix:{}", socket.display());
+    let at_port = format!("tcp:127.0.0.1:{port}");
+    for local in [
+        at_socket.as_str(),
+        at_port.as_str(),
+        "tcp:127.0.0.1:3310",
+        "tcp:127.8.9.10:3310",
+        "tcp:[::1]:3310",
+    ] {
+        proof.check(
+            Address::parse(local).map(|address| address.to_string()) == Ok(local.to_owned()),
+            &format!("{local:?} is an address on this machine"),
+        );
+    }
     for wrong in [
         "/run/clamav/clamd.ctl",
         "unix:clamd.ctl",
         "tcp:localhost",
         "tcp::3310",
         "tcp:host:0",
+        "tcp:127.0.0.1:0",
         "clamd",
     ] {
         proof.check(
@@ -178,12 +196,24 @@ pub async fn run() -> Result<()> {
             &format!("{wrong:?} is refused with a reason"),
         );
     }
+    for remote in [
+        "tcp:10.0.0.5:3310",
+        "tcp:0.0.0.0:3310",
+        "tcp:[2001:db8::5]:3310",
+        "tcp:localhost:3310",
+        "tcp:clamd.internal:3310",
+    ] {
+        proof.check(
+            Address::parse(remote).is_err(),
+            &format!("{remote:?} is refused: only a loopback address, written as numbers"),
+        );
+    }
     proof.check(
         bilibi_clamav_scanner::DEFAULT_MAX_BYTES == 25 * 1024 * 1024,
         "the default size limit is 25 MiB",
     );
 
-    let unix = scanner(Address::Unix(socket.clone()), MAX_BYTES);
+    let unix = scanner(Address::parse(&at_socket)?, MAX_BYTES);
     println!("== over a Unix socket");
     proof.check(unix.name() == "clamav", "the scanner is named clamav");
     proof.check(
@@ -233,28 +263,33 @@ pub async fn run() -> Result<()> {
         scan(&unix, b"any file").await == Verdict::Unavailable,
         "an ERROR reply is Unavailable",
     );
-    fake.mode.store(GARBAGE, Ordering::Relaxed);
-    proof.check(
-        scan(&unix, b"any file").await == Verdict::Unavailable,
-        "a reply that is not clamd's is Unavailable",
-    );
-    fake.mode.store(SILENT, Ordering::Relaxed);
-    let started = Instant::now();
+    for (mode, reply) in NOT_CLAMD {
+        fake.mode.store(mode, Ordering::Relaxed);
+        proof.check(
+            scan(&unix, b"any file").await == Verdict::Unavailable,
+            &format!("the reply {reply:?} is not clamd's answer for a stream, so Unavailable"),
+        );
+    }
+    fake.mode.store(STRANGER, Ordering::Relaxed);
+    let before = fake.connections.load(Ordering::Relaxed);
     let verdict = scan(&unix, b"any file").await;
-    let waited = started.elapsed();
     proof.check(
         verdict == Verdict::Unavailable
-            && waited >= TIMEOUT
-            && waited < TIMEOUT + Duration::from_secs(2),
-        &format!(
-            "no answer is Unavailable after the timeout ({} ms)",
-            waited.as_millis()
-        ),
+            && fake.connections.load(Ordering::Relaxed) == before + 1
+            && unix.version() == VERSION,
+        "a VERSION answer that is not clamd's is Unavailable, and the file is never sent",
+    );
+    fake.mode.store(SILENT, Ordering::Relaxed);
+    proof.check(
+        tokio::time::timeout(TIMEOUT, scan(&unix, b"any file"))
+            .await
+            .is_err(),
+        "a clamd that never answers gives no verdict before Media cuts the scan off",
     );
     fake.mode.store(NORMAL, Ordering::Relaxed);
 
-    println!("== over TCP");
-    let tcp = scanner(Address::Tcp(format!("127.0.0.1:{port}")), MAX_BYTES);
+    println!("== over loopback TCP");
+    let tcp = scanner(Address::parse(&at_port)?, MAX_BYTES);
     proof.check(
         scan(&tcp, b"A clean note.\n").await == Verdict::Clean,
         "a clean file is Clean",
@@ -272,16 +307,18 @@ pub async fn run() -> Result<()> {
     );
 
     println!("== clamd not running");
-    let missing: PathBuf = folder.join("absent.ctl");
+    let missing = Address::parse(&format!("unix:{}", folder.join("absent.ctl").display()))?;
     proof.check(
-        scan(&scanner(Address::Unix(missing), MAX_BYTES), b"any file").await
-            == Verdict::Unavailable,
+        scan(&scanner(missing, MAX_BYTES), b"any file").await == Verdict::Unavailable,
         "a socket file that does not exist is Unavailable",
     );
     let closed = TcpListener::bind("127.0.0.1:0").await?;
     let closed_port = closed.local_addr()?.port();
     drop(closed);
-    let unreachable = scanner(Address::Tcp(format!("127.0.0.1:{closed_port}")), MAX_BYTES);
+    let unreachable = scanner(
+        Address::parse(&format!("tcp:127.0.0.1:{closed_port}"))?,
+        MAX_BYTES,
+    );
     proof.check(
         scan(&unreachable, b"any file").await == Verdict::Unavailable,
         "a TCP port nothing listens on is Unavailable",

@@ -42,17 +42,21 @@ Set these in the environment of the Bilibi server process, such as the instance 
 
 | Variable | What it does | Default |
 | --- | --- | --- |
-| `BILIBI_CLAMAV_ADDRESS` | Where clamd listens: `unix:<socket file>` or `tcp:<host>:<port>`. Example: `unix:/run/clamav/clamd.ctl` (Debian, Ubuntu and Arch) or `tcp:127.0.0.1:3310`. Unset means no scanning. | unset |
-| `BILIBI_CLAMAV_MAX_BYTES` | The largest file sent to clamd, in bytes. Keep it at or below clamd's own `StreamMaxLength`, or every larger file fails. | `26214400` (25 MiB, the `StreamMaxLength` the Debian and Ubuntu packages set) |
-| `BILIBI_CLAMAV_TIMEOUT_SECONDS` | How long one scan may take before Bilibi tries the file again later, in seconds (1 to 600). Keep it a little below the Media setting `media.scan.timeout_seconds` (60 by default). | `55` |
+| `BILIBI_CLAMAV_ADDRESS` | Where clamd listens on this machine: `unix:<socket file>`, or `tcp:<loopback address>:<port>` for a clamd in a local container. Example: `unix:/run/clamav/clamd.ctl` (Debian, Ubuntu and Arch), `tcp:127.0.0.1:3310` or `tcp:[::1]:3310`. Unset means no scanning. | unset |
+| `BILIBI_CLAMAV_MAX_BYTES` | The largest file sent to clamd, in bytes. Keep it at or below all three of clamd's own limits: `StreamMaxLength`, `MaxFileSize` and `MaxScanSize` (see below). | `26214400` (25 MiB, the `StreamMaxLength` and `MaxFileSize` the Debian and Ubuntu packages set) |
 
 A value that is set but wrong, such as `BILIBI_CLAMAV_ADDRESS=/run/clamav/clamd.ctl` without `unix:`, stops Bilibi from starting with a message that says what to fix, so a typo never quietly turns scanning off.
 
-A file larger than `BILIBI_CLAMAV_MAX_BYTES` is never sent to clamd. Under the Media setting `media.scan.policy`, it is stored unscanned with `when_available` (the default) and refused as failed with `required`. Bilibi itself accepts uploads up to `media.max_bytes` (10 MiB by default), so with the defaults every upload is scanned.
+**The address must be on the same machine.** A `tcp:` address is accepted only when it is a loopback address written as numbers (`127.0.0.1`, or `[::1]`). Any other address, and any host name such as `localhost` or `clamd.internal`, stops Bilibi from starting, because clamd has no password and no encryption, so the file bytes would cross the network unprotected. A clamd on another machine would need an encrypted connection through Bilibi's Integration module (`base/integration`); that is a possible later option.
 
-## Using a clamd on another machine
+**Keep `BILIBI_CLAMAV_MAX_BYTES` at or below clamd's three size limits**, because each one fails differently when a file is larger than it:
 
-clamd listens on a local socket by default, which only programs on the same machine can reach. To share one clamd between servers, turn on its `TCPSocket` and `TCPAddr` settings and set `BILIBI_CLAMAV_ADDRESS=tcp:<host>:3310`. clamd has no password or encryption, so keep its TCP port on a private network that only your Bilibi servers can reach.
+- Above `StreamMaxLength`, clamd refuses the file, so the scan fails every time.
+- Above `MaxFileSize` or `MaxScanSize`, clamd skips the file and still answers `OK` (unless its `AlertExceedsMax` setting is on), so a file that was never scanned would be recorded as clean.
+
+A file larger than `BILIBI_CLAMAV_MAX_BYTES` is never sent to clamd. Under the Media setting `media.scan.policy`, it is stored unscanned with `when_available` (the default) and refused as failed with `required`. An ordinary upload is at most `media.max_bytes` (10 MiB by default), so with the defaults it is always scanned. A resumable upload can be larger: its limit is `media.max_bytes` too, but never below 64 MiB and at most 512 MiB. So with the defaults, a resumable upload between 25 MiB and 64 MiB is stored unscanned, or refused as failed with `required`. To scan those files too, raise clamd's three limits and `BILIBI_CLAMAV_MAX_BYTES` to the resumable limit.
+
+There is no timeout setting here, because Media already has one: `media.scan.timeout_seconds` (60 by default) says how long one scan may take. After that, Bilibi stops the scan and tries the file again later. Raise it if clamd needs longer for your largest files.
 
 ## Licence
 

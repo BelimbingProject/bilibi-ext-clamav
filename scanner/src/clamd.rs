@@ -9,7 +9,7 @@
 //! `stream: <signature> FOUND`, or `<message> ERROR` (for example
 //! `INSTREAM size limit exceeded. ERROR` when the file is larger than its
 //! `StreamMaxLength`), then closes the connection.
-use std::{fmt, io, path::PathBuf};
+use std::{fmt, io, net::SocketAddr, path::PathBuf, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpStream, UnixStream},
@@ -21,17 +21,25 @@ const CHUNK: usize = 64 * 1024;
 /// The longest reply read. clamd's replies are one short line; anything
 /// longer is not clamd.
 const REPLY_LIMIT: usize = 4 * 1024;
+/// How long opening the socket may take. clamd is on this machine, so a
+/// connection that is not open by then will not open.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Where clamd listens.
+/// Where clamd listens, always on this machine: a socket file or a loopback
+/// TCP port. clamd has no encryption, so [`Address::parse`] is the only way
+/// to make one and it refuses every other machine.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum Address {
+pub struct Address(Target);
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Target {
     /// A local socket file, `unix:/run/clamav/clamd.ctl`.
     Unix(PathBuf),
-    /// A TCP host and port, `tcp:127.0.0.1:3310`.
-    Tcp(String),
+    /// A loopback IP address and port, `tcp:127.0.0.1:3310` or `tcp:[::1]:3310`.
+    Tcp(SocketAddr),
 }
 impl Address {
-    /// `unix:<absolute path>` or `tcp:<host>:<port>`.
+    /// `unix:<absolute path>` or `tcp:<loopback IP address>:<port>`.
     pub fn parse(text: &str) -> Result<Self, String> {
         let text = text.trim();
         if let Some(path) = text.strip_prefix("unix:") {
@@ -40,31 +48,30 @@ impl Address {
                     "{text:?}: a unix: address names an absolute socket path, such as unix:/run/clamav/clamd.ctl"
                 ));
             }
-            return Ok(Self::Unix(PathBuf::from(path)));
+            return Ok(Self(Target::Unix(PathBuf::from(path))));
         }
         if let Some(target) = text.strip_prefix("tcp:") {
-            let port = target
-                .rsplit_once(':')
-                .filter(|(host, _)| !host.is_empty())
-                .and_then(|(_, port)| port.parse::<u16>().ok())
-                .filter(|port| *port > 0);
-            if port.is_none() {
-                return Err(format!(
-                    "{text:?}: a tcp: address names a host and port, such as tcp:127.0.0.1:3310"
-                ));
-            }
-            return Ok(Self::Tcp(target.to_owned()));
+            return target
+                .parse::<SocketAddr>()
+                .ok()
+                .filter(|target| target.ip().is_loopback() && target.port() > 0)
+                .map(|target| Self(Target::Tcp(target)))
+                .ok_or_else(|| {
+                    format!(
+                        "{text:?}: a tcp: address names a loopback address and port on this machine, written as numbers, such as tcp:127.0.0.1:3310 or tcp:[::1]:3310. Host names and other machines are refused, because clamd has no encryption and the file bytes would cross the network unprotected"
+                    )
+                });
         }
         Err(format!(
-            "{text:?}: start the address with unix: (a socket file) or tcp: (host and port)"
+            "{text:?}: start the address with unix: (a socket file) or tcp: (a loopback address and port)"
         ))
     }
 }
 impl fmt::Display for Address {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Unix(path) => write!(f, "unix:{}", path.display()),
-            Self::Tcp(target) => write!(f, "tcp:{target}"),
+        match &self.0 {
+            Target::Unix(path) => write!(f, "unix:{}", path.display()),
+            Target::Tcp(target) => write!(f, "tcp:{target}"),
         }
     }
 }
@@ -74,14 +81,25 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 
 /// One clamd connection; clamd answers one command per connection.
 async fn connect(address: &Address) -> io::Result<Box<dyn Io>> {
-    Ok(match address {
-        Address::Unix(path) => Box::new(UnixStream::connect(path).await?),
-        Address::Tcp(target) => {
-            let stream = TcpStream::connect(target.as_str()).await?;
-            stream.set_nodelay(true)?;
-            Box::new(stream)
-        }
-    })
+    let open = async {
+        let stream: Box<dyn Io> = match &address.0 {
+            Target::Unix(path) => Box::new(UnixStream::connect(path).await?),
+            Target::Tcp(target) => {
+                let stream = TcpStream::connect(*target).await?;
+                stream.set_nodelay(true)?;
+                Box::new(stream)
+            }
+        };
+        Ok::<_, io::Error>(stream)
+    };
+    tokio::time::timeout(CONNECT_TIMEOUT, open)
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "clamd did not accept the connection in time",
+            )
+        })?
 }
 
 /// Read one reply: up to its NUL, or to the end if clamd closes first.
@@ -115,13 +133,17 @@ async fn reply(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<String> {
 }
 
 /// `zVERSION`: the engine and signature version, such as
-/// `ClamAV 1.4.1/27470/Tue Nov 26 09:35:33 2024`.
+/// `ClamAV 1.4.1/27470/Tue Nov 26 09:35:33 2024`. Any other reply is not
+/// clamd's and is an error.
 pub(crate) async fn version(address: &Address) -> io::Result<String> {
     let mut stream = connect(address).await?;
     stream.write_all(b"zVERSION\0").await?;
     let text = reply(&mut stream).await?;
-    if text.ends_with("ERROR") {
-        return Err(io::Error::other(text));
+    if !text.starts_with("ClamAV ") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("not clamd's version reply: {text}"),
+        ));
     }
     Ok(text)
 }
@@ -137,7 +159,8 @@ pub(crate) enum Answer {
     Error(String),
 }
 
-/// Classify one INSTREAM reply.
+/// Classify one INSTREAM reply. Only exactly `stream: OK` is clean and only
+/// `stream: <signature> FOUND` is a finding; any other text is an error.
 pub(crate) fn answer(reply: &str) -> Answer {
     let reply = reply.trim();
     if reply.ends_with("ERROR") {
@@ -146,8 +169,9 @@ pub(crate) fn answer(reply: &str) -> Answer {
         }
         return Answer::Error(reply.to_owned());
     }
-    // `stream: …`; a session would prefix a request number (`1: stream: …`).
-    let body = reply.rsplit_once(": ").map_or(reply, |(_, body)| body);
+    let Some(body) = reply.strip_prefix("stream: ") else {
+        return Answer::Error(reply.to_owned());
+    };
     if body == "OK" {
         return Answer::Clean;
     }

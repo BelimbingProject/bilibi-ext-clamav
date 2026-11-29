@@ -12,14 +12,18 @@ This one needs no database and no ClamAV, so CI runs it on every pull request:
 cargo run -p bilibi-clamav-walkthrough -- protocol
 ```
 
-It starts a small server that speaks the clamd protocol, on a Unix socket and on TCP, and checks that:
+It starts a small server that speaks the clamd protocol, on a Unix socket and on a loopback TCP port, and checks that:
 
 - a clean file is `Clean`, and the EICAR test file is `Infected` with the signature name clamd gave;
 - a 300 KiB file arrives whole, in several size-prefixed chunks;
 - the version is the `VERSION` answer, and "unknown" before clamd answered;
-- an `ERROR` reply, a reply that is not clamd's, no reply within the timeout, a file past clamd's size limit, and a clamd that is not running are all `Unavailable`;
+- an `ERROR` reply, a file past clamd's size limit, and a clamd that is not running are all `Unavailable`;
+- a reply that is not in clamd's exact form is `Unavailable` too: another server's text, a bare `OK`, `x: OK`, `1: stream: OK`, and a `FOUND` with no signature name;
+- a server whose `VERSION` answer is not clamd's is `Unavailable`, and the file is never sent to it;
+- a clamd that never answers gives no verdict, so the scan is cut off from outside, the way Media does after `media.scan.timeout_seconds`;
 - a file larger than `max_bytes` is never sent;
-- wrong `BILIBI_CLAMAV_ADDRESS` values are refused, and the default size limit is 25 MiB.
+- `unix:` and loopback `tcp:` addresses are accepted, and wrong ones are refused, including another machine (`tcp:10.0.0.5:3310`) and host names (`tcp:localhost:3310`);
+- the default size limit is 25 MiB.
 
 ## `media`: a real clamd inside Bilibi
 

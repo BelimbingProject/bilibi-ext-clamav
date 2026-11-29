@@ -11,7 +11,7 @@ ClamAV is made by Cisco Systems, Inc. and is licensed under GPL-2.0; it is not p
 
 ## Before you start: memory
 
-**clamd needs about 1 to 1.5 GB of RAM** for the signatures, on top of what Bilibi uses, because it loads all of them into memory. While it loads new signatures, it can briefly need about twice as much, because it keeps the old set working until the new one is ready. On a small server, check `free -h` first; if memory is tight, add swap or use a clamd on another machine (see "Using a clamd on another machine" in the [README](../README.md#using-a-clamd-on-another-machine)).
+**clamd needs about 1 to 1.5 GB of RAM** for the signatures, on top of what Bilibi uses, because it loads all of them into memory. While it loads new signatures, it can briefly need about twice as much, because it keeps the old set working until the new one is ready. On a small server, check `free -h` first; if memory is tight, add swap or memory, because clamd must run on the same machine as Bilibi (the [README](../README.md#settings) says why).
 
 ## 1. Install the packages
 
@@ -82,13 +82,15 @@ sudo journalctl -u bilibi@<instance> | grep -i clam
 
 You should see `ClamAV scanner bound: clamd at unix:/run/clamav/clamd.ctl answers (ClamAV …)`. If the line says clamd is not reachable instead, see "If something is wrong" below.
 
-**Check the size limit.** The Extension sends files up to 25 MiB, which matches the `StreamMaxLength` the Debian and Ubuntu packages set. Check yours:
+**Check the size limits.** The Extension sends files up to 25 MiB, which matches the `StreamMaxLength` and `MaxFileSize` the Debian and Ubuntu packages set. clamd has three limits that matter here, so check all of yours:
 
 ```sh
-grep -i StreamMaxLength /etc/clamav/clamd.conf      # /etc/clamav/clamd.conf on Arch too
+grep -iE 'StreamMaxLength|MaxFileSize|MaxScanSize' /etc/clamav/clamd.conf      # /etc/clamav/clamd.conf on Arch too
 ```
 
-If it is lower than 25M, set `BILIBI_CLAMAV_MAX_BYTES` to the same number of bytes (for example `10485760` for 10M), or raise `StreamMaxLength` and restart clamd. The [README](../README.md#settings) lists every setting.
+A limit with no line, or whose line starts with `#`, has the built-in value that `man clamd.conf` gives for your ClamAV version.
+
+`BILIBI_CLAMAV_MAX_BYTES` must be at or below **all three**. If any of them is lower than 25M, set `BILIBI_CLAMAV_MAX_BYTES` to the smallest one in bytes (for example `10485760` for 10M), or raise the limits and restart clamd. This matters because clamd refuses a file larger than `StreamMaxLength`, but it only skips a file larger than `MaxFileSize` or `MaxScanSize` and still answers `OK` (unless `AlertExceedsMax` is on), so Bilibi would record a file that was never scanned as clean. The [README](../README.md#settings) lists every setting.
 
 ## 5. Check it in Bilibi
 
@@ -102,7 +104,8 @@ If it is lower than 25M, set `BILIBI_CLAMAV_MAX_BYTES` to the same number of byt
 | --- | --- |
 | `clamd … is not reachable (No such file or directory)` | clamd is not running, or the socket file is elsewhere. Run `systemctl status clamav-daemon` and check the `LocalSocket` line in clamd.conf. |
 | `clamd … is not reachable (Permission denied)` | The Bilibi service account may not open the socket. Check that `LocalSocketMode` in clamd.conf is `666`, or add the Bilibi service account to the `clamav` group and restart Bilibi. |
-| `clamd refused a file as larger than its StreamMaxLength` | Lower `BILIBI_CLAMAV_MAX_BYTES` to match `StreamMaxLength`, or raise `StreamMaxLength`. |
+| `clamd refused a file as larger than its StreamMaxLength` | Lower `BILIBI_CLAMAV_MAX_BYTES` to the smallest of clamd's `StreamMaxLength`, `MaxFileSize` and `MaxScanSize`, or raise those limits and restart clamd (see "Check the size limits" in step 4). |
+| Bilibi does not start, and the message says `a tcp: address names a loopback address` | `BILIBI_CLAMAV_ADDRESS` names another machine or a host name. Use the socket file (`unix:/run/clamav/clamd.ctl`) or a loopback address such as `tcp:127.0.0.1:3310`. |
 | Files stay "checking" and then show as failed | clamd was down for more than about eight minutes. Start it, then scan the files again from Quarantined Files. |
 | clamd stops by itself after a while | It probably ran out of memory. Check `journalctl -k | grep -i oom` and see "Before you start: memory". |
 
