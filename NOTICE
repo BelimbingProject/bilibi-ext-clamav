@@ -1,0 +1,27 @@
+ClamAV scanning for Bilibi (bilibi-ext-clamav)
+Copyright (c) 2026 Belimbing Project. The code in this repository is licensed
+under the MIT License; see LICENSE.
+
+This Extension works with ClamAV(R), an open-source antivirus engine by
+Cisco Systems, Inc., licensed under the GNU General Public License,
+version 2 (GPL-2.0).
+
+  ClamAV:          https://www.clamav.net
+  ClamAV licence:  https://github.com/Cisco-Talos/clamav/blob/main/COPYING.txt
+
+ClamAV is not included in this repository or in anything built from it. This
+Extension does not link libclamav, does not contain, copy or adapt any ClamAV
+source code, and does not change ClamAV. The operator installs ClamAV
+separately, from their operating system's packages or from Cisco, and this
+Extension talks to the running ClamAV daemon (clamd) only over its documented
+socket protocol (https://docs.clamav.net/manual/Usage/Scanning.html#clamd).
+
+Virus signatures come from the official ClamAV signature databases, which the
+operator downloads with ClamAV's freshclam tool. They are provided under their
+own terms, published by Cisco; see https://docs.clamav.net and
+https://www.clamav.net.
+
+ClamAV is a registered trademark of Cisco Systems, Inc. The name is used here
+only to say which antivirus engine this Extension works with. This project is
+not made, sponsored, endorsed or supported by Cisco Systems, Inc. or the ClamAV
+project.

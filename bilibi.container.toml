@@ -1,0 +1,3 @@
+id = "clamav"
+layer = "extension"
+code = "reviewed"

@@ -1,0 +1,26 @@
+# Scanner (`clamav/scanner`), the one module of the ClamAV Extension.
+# Discovered by the Platform when this repository is mounted at
+# apps/extensions/clamav; never built alone. It talks to a separately
+# installed clamd over its socket protocol and links no ClamAV code.
+[package]
+name = "bilibi-clamav-scanner"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+publish = false
+
+[dependencies]
+bilibi-media.workspace = true
+bilibi-module-registry.workspace = true
+inventory.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+# Cargo makes a member of every path dependency of a member, dev-dependencies
+# included, so this edge is what lets the mounted gates format, lint and build
+# the walkthrough. It is never a product dependency.
+bilibi-clamav-walkthrough = { path = "../fixtures/walkthrough" }
+
+[lints]
+workspace = true

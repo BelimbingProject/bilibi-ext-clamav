@@ -1,0 +1,29 @@
+# The ClamAV Extension's walkthroughs: example-only, never a product
+# dependency. Discovery never sees `fixtures/`; the scanner crate lists this
+# crate as a dev-dependency so the mounted gates format, lint and build it as
+# a workspace member. See README.md here.
+[package]
+name = "bilibi-clamav-walkthrough"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+publish = false
+
+[dependencies]
+bilibi-base.workspace = true
+bilibi-clamav-scanner = { path = "../../scanner" }
+bilibi-core.workspace = true
+bilibi-database.workspace = true
+bilibi-media.workspace = true
+bilibi-module-registry.workspace = true
+bilibi-queue.workspace = true
+bilibi-tenancy.workspace = true
+bilibi-walkthrough-fixture = { path = "../../../../../fixtures/walkthrough" }
+bilibi-web.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-postgres.workspace = true
+
+[lints]
+workspace = true
