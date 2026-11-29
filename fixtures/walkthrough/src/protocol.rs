@@ -7,7 +7,8 @@
 //! for a stream holding the EICAR test file, `INSTREAM size limit exceeded.
 //! ERROR` past its 1 MiB limit (closing without reading the rest, as clamd
 //! does), and, when told to, an error, no answer at all, or a reply that is
-//! not clamd's (to VERSION, or to INSTREAM).
+//! not clamd's (to VERSION, or to INSTREAM). The checks also read the
+//! warnings the scanner sends to the server log.
 use crate::{eicar, Proof, Result};
 use bilibi_clamav_scanner::{Address, Clamd, Config};
 use bilibi_media::{ScanFacts, Scanner, Verdict};
@@ -33,6 +34,11 @@ const MAX_BYTES: u64 = 4 * 1024 * 1024;
 /// How long these checks let one scan run before cutting it off, the way
 /// Media does after its `media.scan.timeout_seconds`.
 const TIMEOUT: Duration = Duration::from_secs(2);
+/// The fixed text of two warnings an operator sees in the server log
+/// (`docs/install.md`, "If something is wrong", and `scanner/README.md`,
+/// "Logging").
+const REFUSED: &str = "clamd refused a file as larger than its StreamMaxLength.";
+const STOPPED: &str = "clamd stopped answering; new files wait as pending and retry.";
 
 const NORMAL: u8 = 0;
 const ERROR: u8 = 1;
@@ -150,6 +156,19 @@ pub async fn run() -> Result<()> {
     let socket = folder.join("clamd.ctl");
     let _ = std::fs::remove_file(&socket);
 
+    let logged: Arc<Mutex<Vec<&'static str>>> = Arc::default();
+    let sink = logged.clone();
+    bilibi_module_registry::install_log_sink(move |event| {
+        if let Ok(mut logged) = sink.lock() {
+            logged.push(event.template);
+        }
+    });
+    let count = |line: &str| {
+        logged.lock().map_or(0, |logged| {
+            logged.iter().filter(|seen| **seen == line).count()
+        })
+    };
+
     let fake = Arc::new(Fake::default());
     let unix = UnixListener::bind(&socket)?;
     let shared = fake.clone();
@@ -249,8 +268,13 @@ pub async fn run() -> Result<()> {
     let started = Instant::now();
     let verdict = scan(&unix, &pattern(2 * LIMIT)).await;
     proof.check(
-        verdict == Verdict::Unavailable && started.elapsed() < TIMEOUT,
-        "a file past clamd's StreamMaxLength is Unavailable (size limit exceeded), answered at once",
+        verdict == Verdict::Unavailable && started.elapsed() < TIMEOUT && count(REFUSED) == 1,
+        "a file past clamd's StreamMaxLength is Unavailable, answered at once, and the log says clamd refused it",
+    );
+    let verdict = scan(&unix, &pattern(2 * LIMIT)).await;
+    proof.check(
+        verdict == Verdict::Unavailable && count(REFUSED) == 1 && count(STOPPED) == 0,
+        "a second such file is Unavailable too, and the log does not repeat the line",
     );
     let before = fake.connections.load(Ordering::Relaxed);
     let verdict = scan(&unix, &pattern(MAX_BYTES as usize + 1)).await;
@@ -279,12 +303,26 @@ pub async fn run() -> Result<()> {
             && unix.version() == VERSION,
         "a VERSION answer that is not clamd's is Unavailable, and the file is never sent",
     );
-    fake.mode.store(SILENT, Ordering::Relaxed);
+    fake.mode.store(NORMAL, Ordering::Relaxed);
     proof.check(
-        tokio::time::timeout(TIMEOUT, scan(&unix, b"any file"))
-            .await
-            .is_err(),
-        "a clamd that never answers gives no verdict before Media cuts the scan off",
+        scan(&unix, b"A clean note.\n").await == Verdict::Clean,
+        "once clamd answers again, a clean file is Clean",
+    );
+    fake.mode.store(SILENT, Ordering::Relaxed);
+    let stopped = count(STOPPED);
+    let cut_off = tokio::time::timeout(TIMEOUT, scan(&unix, b"any file"))
+        .await
+        .is_err();
+    proof.check(
+        cut_off && count(STOPPED) == stopped + 1,
+        "a clamd that never answers gives no verdict before Media cuts the scan off, and the log says clamd stopped answering",
+    );
+    let cut_off = tokio::time::timeout(TIMEOUT, scan(&unix, b"any file"))
+        .await
+        .is_err();
+    proof.check(
+        cut_off && count(STOPPED) == stopped + 1,
+        "a second scan that is cut off does not repeat the line",
     );
     fake.mode.store(NORMAL, Ordering::Relaxed);
 

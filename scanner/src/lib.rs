@@ -96,9 +96,6 @@ impl Clamd {
             warned_limit: AtomicBool::new(false),
         }
     }
-    pub fn config(&self) -> &Config {
-        &self.config
-    }
     /// Ask clamd for its version now and keep it.
     pub async fn refresh_version(&self) -> std::io::Result<String> {
         let found = clamd::version(&self.config.address).await?;
@@ -132,6 +129,23 @@ impl Clamd {
         }
     }
 }
+/// Says clamd stopped answering when a scan ends while it still waits for
+/// clamd. Media drops `scan` at its timeout and nothing after the wait runs
+/// then, so only a drop can say it.
+struct CutOff<'a>(Option<&'a Clamd>);
+impl Drop for CutOff<'_> {
+    fn drop(&mut self) {
+        if let Some(scanner) = self.0 {
+            scanner.reached(
+                false,
+                Some(&std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "the scan was stopped before clamd answered",
+                )),
+            );
+        }
+    }
+}
 impl Scanner for Clamd {
     fn name(&self) -> &str {
         NAME
@@ -151,7 +165,10 @@ impl Scanner for Clamd {
             if bytes.len() as u64 > self.config.max_bytes {
                 return Verdict::Unavailable;
             }
-            let answer = match self.exchange(bytes).await {
+            let mut cut_off = CutOff(Some(self));
+            let exchanged = self.exchange(bytes).await;
+            cut_off.0 = None;
+            let answer = match exchanged {
                 Ok(answer) => answer,
                 Err(error) => {
                     self.reached(false, Some(&error));

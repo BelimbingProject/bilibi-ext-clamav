@@ -34,7 +34,7 @@ Then it maps the reply from clamd. Only these exact forms count as an answer:
 
 ## Timeouts
 
-The scanner has no scan timeout of its own. Media cuts `scan` off after its setting `media.scan.timeout_seconds` (60 by default) and tries the file again later, exactly as for `Unavailable`. So a clamd that accepts the file and then never answers is handled by Media.
+The scanner has no scan timeout of its own. Media cuts `scan` off after its setting `media.scan.timeout_seconds` (60 by default) and tries the file again later, exactly as for `Unavailable`. So a clamd that accepts the file and then never answers is handled by Media, and the scanner logs that clamd stopped answering (see Logging).
 
 Two short, fixed limits remain, and neither is a setting:
 
@@ -49,7 +49,17 @@ The scanner gets only the bytes, their detected type and their size from Media, 
 
 ## Logging
 
-The log gets one plain line when the scanner is bound, when clamd stops answering, and when it answers again, rather than one line per retry, because Media retries every pending file. Warnings go through the Platform `server_log!`, so they also appear wherever the server collects its warnings.
+Media retries every pending file, so the scanner logs an outage once and not once per retry:
+
+| Line | When | How often |
+| --- | --- | --- |
+| `ClamAV scanner bound …` (clamd answers, or is not reachable yet), or `ClamAV scanning is off …` | Bilibi starts | once |
+| `clamd … stopped answering (…)` | clamd cannot be reached, closes without a reply, answers `VERSION` with text that is not clamd's, or gives no answer before Media cuts the scan off | once, when the outage starts |
+| `clamd … answers again.` | the next scan that gets a reply | once, when the outage ends |
+| `clamd … refused a …-byte file as larger than its StreamMaxLength` | clamd answers `INSTREAM size limit exceeded. ERROR` | once, until Bilibi restarts |
+| `clamd … answered a scan with an error: …` | any other `… ERROR` reply, or a reply that is not in clamd's form | every time, because it can be about one file |
+
+Warnings go through the Platform `server_log!`, so they also appear wherever the server collects its warnings.
 
 ## No ClamAV code here
 
@@ -57,4 +67,4 @@ The log gets one plain line when the scanner is bound, when clamd stops answerin
 
 ## Proof
 
-[`fixtures/walkthrough`](../fixtures/walkthrough/README.md): `protocol` checks every row of the table above against a stand-in clamd, and `media` runs the whole path from upload to quarantine against a real clamd.
+[`fixtures/walkthrough`](../fixtures/walkthrough/README.md): `protocol` checks every row of the reply table above against a stand-in clamd, and that the size-limit and stopped-answering lines are logged once, and `media` runs the whole path from upload to quarantine against a real clamd.
