@@ -102,12 +102,12 @@ A limit with no line, or whose line starts with `#`, has the built-in value that
 
 | What you see | What to do |
 | --- | --- |
-| `clamd … is not reachable (No such file or directory)` | clamd is not running, or the socket file is elsewhere. Run `systemctl status clamav-daemon` and check the `LocalSocket` line in clamd.conf. |
-| `clamd … is not reachable (Permission denied)` | The Bilibi service account may not open the socket. Check that `LocalSocketMode` in clamd.conf is `666`, or add the Bilibi service account to the `clamav` group and restart Bilibi. |
-| `clamd refused a file as larger than its StreamMaxLength` | Lower `BILIBI_CLAMAV_MAX_BYTES` to the smallest of clamd's `StreamMaxLength`, `MaxFileSize` and `MaxScanSize`, or raise those limits and restart clamd (see "Check the size limits" in step 4). |
+| `clamd … is not reachable (No such file or directory (os error 2))` | clamd is not running, or the socket file is elsewhere. Run `systemctl status clamav-daemon` and check the `LocalSocket` line in clamd.conf. |
+| `clamd … is not reachable (Permission denied (os error 13))` | The Bilibi service account may not open the socket. Check that `LocalSocketMode` in clamd.conf is `666`, or add the Bilibi service account to the `clamav` group and restart Bilibi. |
+| `clamd … refused a …-byte file as larger than its StreamMaxLength` | Lower `BILIBI_CLAMAV_MAX_BYTES` to the smallest of clamd's `StreamMaxLength`, `MaxFileSize` and `MaxScanSize`, or raise those limits and restart clamd (see "Check the size limits" in step 4). |
 | Bilibi does not start, and the message says `a tcp: address names a loopback address` | `BILIBI_CLAMAV_ADDRESS` names another machine or a host name. Use the socket file (`unix:/run/clamav/clamd.ctl`) or a loopback address such as `tcp:127.0.0.1:3310`. |
 | Files stay "checking" and then show as failed | clamd was down for more than about eight minutes. Start it, then scan the files again from Quarantined Files. |
-| clamd stops by itself after a while | It probably ran out of memory. Check `journalctl -k | grep -i oom` and see "Before you start: memory". |
+| clamd stops by itself after a while | It probably ran out of memory. Check `journalctl -k \| grep -i oom` and see "Before you start: memory". |
 
 ## Where to go next
 

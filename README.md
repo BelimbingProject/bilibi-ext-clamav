@@ -64,10 +64,10 @@ The code in this repository is MIT licensed ([`LICENSE`](LICENSE)). ClamAV itsel
 
 ## Working on this Extension
 
-The repository builds only when mounted in a Bilibi Platform checkout at `apps/extensions/clamav`. It has one module:
+The repository builds only when mounted in a Bilibi Platform checkout at `apps/extensions/clamav`. It has one module, and the walkthroughs that prove it:
 
 - [`scanner/`](scanner/README.md): the scanner (module `clamav/scanner`) and how it speaks to clamd.
-- [`fixtures/walkthrough/`](fixtures/walkthrough/README.md): the two walkthroughs that prove it, one against a stand-in clamd and one against a real clamd.
+- [`fixtures/walkthrough/`](fixtures/walkthrough/README.md): the two walkthroughs, one against a stand-in clamd and one against a real clamd.
 
 CI (`.github/workflows/ci.yml`) mounts this repository in the Bilibi revision named in `.github/bilibi-revision`, runs the Platform gates (`scripts/domain-ci.sh`), then runs the stand-in clamd walkthrough.
 
