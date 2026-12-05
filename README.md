@@ -76,3 +76,10 @@ CI (`.github/workflows/ci.yml`) mounts this repository in the Bilibi revision na
 - [Install ClamAV for Bilibi](docs/install.md)
 - [How the scanner talks to clamd](scanner/README.md)
 - [ClamAV documentation](https://docs.clamav.net)
+
+## Rerunning failed PR jobs
+
+The author of an open pull request can comment `/rerun-failed RUN_ID`, replacing
+`RUN_ID` with the number in the failed workflow run's URL. The run must be a
+pull-request workflow for the PR's current head; GitHub limits reruns to 30 days.
+The command reruns the failed jobs and their dependent jobs.
